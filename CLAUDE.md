@@ -140,7 +140,8 @@ npm run build:dev  # one-off dev build
 
 # Log in as a user (dev only — impersonation skips the auth providers)
 dgg open <name> --as admin                 # any username; bare --as opens the impersonate page
-# In the browser: https://<name>.dgg.localhost/impersonate, or "Impersonate" in the navbar's log-in / account menu
+# In the browser: https://<name>.dgg.localhost/impersonate, or the navbar's log-in / account menu:
+# "Switch to" lists Admin and the five newest users; "Other user" opens the impersonate page
 ```
 
 ## Agent notes
