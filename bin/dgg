@@ -570,7 +570,7 @@ agent_settings_json() {
     for sub in ls status url path ps logs help create add up down restart build test migrate render "snapshot ls" "snapshot restore" "proxy status"; do
       rules_allow+="      \"Bash($bin $sub:*)\","$'\n'
     done
-    for sub in rm remove destroy "snapshot save" "snapshot rm"; do
+    for sub in rm remove destroy ship "snapshot save" "snapshot rm"; do
       rules_ask+="      \"Bash($bin $sub:*)\","$'\n'
     done
   done
@@ -610,6 +610,19 @@ ensure_ignored() {
   [[ "$exclude" = /* ]] || exclude="$worktree/$exclude"
   mkdir -p "$(dirname "$exclude")"
   grep -qxF "$path" "$exclude" 2>/dev/null || echo "$path" >> "$exclude"
+}
+
+# Skills in this repo's .claude/skills that work on environments, linked into
+# an environment and its worktrees: like settings, Claude Code doesn't look
+# for them above the directory a session starts in (a worktree is its own repo).
+AGENT_SKILLS=(ship-env)
+link_agent_skills() {
+  local dest="$1" skill
+  mkdir -p "$dest/.claude/skills"
+  for skill in "${AGENT_SKILLS[@]}"; do
+    ln -sfn "$ROOT/.claude/skills/$skill" "$dest/.claude/skills/$skill"
+    if [ -d "$dest/.git" ] || [ -f "$dest/.git" ]; then ensure_ignored "$dest" ".claude/skills/$skill"; fi
+  done
 }
 
 write_agent_files() {
@@ -695,6 +708,7 @@ The TLS cert is trusted system-wide (mkcert), so browsers and curl need no flags
 - To change a website setting for this environment only, set it on \`\$config\` in \`$dir/website.override.php\` (create it if missing), then \`$dgg render $name\`. It's applied after the shared config and isn't regenerated.
 - Settings shared by all environments live in \`$SHARED_CONFIG_DIR\` and contain live API keys. Don't read them; if one needs changing, ask the user.
 - Ask the user before \`$dgg rm\`, \`$dgg snapshot save\` or \`scripts/cleanup.sh\`: they delete work or change what every future environment starts from.
+- Never run \`$dgg ship\` on your own: it pushes, merges and deletes this environment. The user starts it by typing \`/ship-env\`.
 - This environment's database is its own. Other environments are someone else's work in progress — leave them alone.
 MARKDOWN
   # For agents that read AGENTS.md instead
@@ -702,6 +716,7 @@ MARKDOWN
 
   mkdir -p "$dir/.claude"
   agent_settings_json > "$dir/.claude/settings.json"
+  link_agent_skills "$dir"
   # In a worktree the committed .claude/settings.json belongs to that repo, so
   # ours goes in settings.local.json — and only if nothing is there, since
   # Claude Code saves the user's own "always allow" choices in the same file.
@@ -713,6 +728,7 @@ MARKDOWN
       agent_settings_json > "$path/.claude/settings.local.json"
     fi
     ensure_ignored "$path" ".claude/settings.local.json"
+    link_agent_skills "$path"
   done < <(env_worktrees "$name")
 }
 
@@ -1382,6 +1398,213 @@ cmd_rm() {
   ok "Removed '$name' (its branches are untouched)"
 }
 
+# ── Shipping ─────────────────────────────────────────────────────────────────
+
+# Merge order: servers before the clients that use them.
+SHIP_ORDER=(chat live-ws chat-gui website)
+
+# The PR label for a branch's prefix (feat/… → enhancement); empty for none.
+branch_label() {
+  case "${1%%/*}" in
+    feat) echo enhancement ;;
+    fix) echo bug ;;
+    chore) echo chore ;;
+    refactor) echo refactor ;;
+    docs) echo documentation ;;
+    ci) echo ci ;;
+  esac
+}
+
+# owner/name of a service's GitHub repo, from its clone's origin.
+repo_slug() {
+  local url
+  url="$(git -C "$(repo_dir "$1")" remote get-url origin)"
+  url="${url%.git}"
+  echo "${url#*github.com[:/]}"
+}
+
+# Push each worktree branch that has commits origin's default branch lacks,
+# open a PR for it if there isn't one, wait until CI passes on every PR, merge
+# them all (merge commits), then remove the environment. Stops before merging
+# anything if a check fails, a PR conflicts or is blocked, or CI runs too long;
+# running it again picks up where it left off.
+cmd_ship() {
+  require_init
+  command -v gh >/dev/null 2>&1 || die "dgg ship needs the GitHub CLI (gh)"
+  resolve_env "$@"
+  local name="$ENV_NAME" yes="" keep="" independent="" only="" timeout=60
+  local usage="Usage: dgg ship [name] [--only svc,…] [--independent] [--keep] [--timeout MINUTES] [--yes]"
+  set -- "${ARGS[@]}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -y|--yes) yes=1 ;;
+      --keep) keep=1 ;;
+      --independent) independent=1 ;;
+      --only) [ $# -gt 1 ] || die "$usage"; only=",$2,"; shift ;;
+      --only=*) only=",${1#--only=}," ;;
+      --timeout) [ $# -gt 1 ] || die "$usage"; timeout="$2"; shift ;;
+      --timeout=*) timeout="${1#--timeout=}" ;;
+      *) die "$usage" ;;
+    esac
+    shift
+  done
+  [[ "$timeout" =~ ^[0-9]+$ ]] || die "--timeout takes whole minutes"
+
+  local dir svc path branch base ahead head merged_prs i
+  local ship=() branches=() later=()
+  dir="$(env_dir "$name")"
+  for svc in "${SHIP_ORDER[@]}"; do
+    path="$dir/$svc"
+    [ -d "$path" ] || continue
+    # Teardown would refuse later anyway; better to find out before merging.
+    if worktree_dirty "$path"; then
+      die "envs/$name/$svc has uncommitted changes. Commit or stash them first."
+    fi
+    branch="$(git -C "$path" branch --show-current)"
+    [ -n "$branch" ] || continue # detached: not being changed here
+    fetch_repo "$svc"
+    base="$(default_ref "$svc")"
+    ahead="$(git -C "$path" rev-list --count "$base..HEAD")"
+    [ "$ahead" -gt 0 ] || continue # nothing that isn't already merged
+    # A squash- or rebase-merged branch still looks ahead; its merged PR says otherwise.
+    head="$(git -C "$path" rev-parse HEAD)"
+    merged_prs="$(gh pr list --repo "$(repo_slug "$svc")" --head "$branch" --state merged --json headRefOid \
+      --jq "map(select(.headRefOid == \"$head\")) | length" 2>/dev/null)" || merged_prs=0
+    [ "${merged_prs:-0}" = "0" ] || continue
+    if [ -n "$only" ] && [[ "$only" != *",$svc,"* ]]; then
+      later+=("$svc")
+      continue
+    fi
+    ship+=("$svc")
+    branches+=("$branch")
+  done
+
+  # The website builds against the published dgg-chat-gui package, not the
+  # worktree, so a website change that needs new chat-gui code can't merge
+  # until chat-gui is released and the website's dependency bumped.
+  if [ -z "$independent" ] && [[ " ${ship[*]} " == *" chat-gui "* ]] && [[ " ${ship[*]} " == *" website "* ]]; then
+    die "chat-gui and website both have changes, and website builds against the released dgg-chat-gui package. Either:
+  dgg ship $name --only chat-gui    then release chat-gui, bump dgg-chat-gui in website, and run dgg ship again
+  dgg ship $name --independent      if the website change doesn't need the new chat-gui"
+  fi
+
+  local teardown=1
+  [ -z "$keep" ] && [ ${#later[@]} -eq 0 ] || teardown=""
+
+  if [ ${#ship[@]} -eq 0 ]; then
+    [ ${#later[@]} -eq 0 ] || die "Nothing to ship with --only; still unmerged: ${later[*]}"
+    info "Nothing to ship in '$name': no branch has commits that aren't merged."
+  else
+    info "Shipping '$name' (merge commits, once CI passes on every PR):"
+    for i in "${!ship[@]}"; do
+      printf '  %-9s %s → %s\n' "${ship[$i]}" "${branches[$i]}" "$(repo_slug "${ship[$i]}")"
+    done
+  fi
+  if [ -n "$teardown" ]; then
+    info "Then remove '$name': containers, its database and worktrees (branches are kept)."
+  elif [ ${#later[@]} -gt 0 ]; then
+    info "'$name' stays: ${later[*]} still to ship."
+  fi
+  [ ${#ship[@]} -gt 0 ] || [ -n "$teardown" ] || return 0
+
+  if [ -z "$yes" ]; then
+    [ -t 0 ] || die "Pass --yes to go ahead (no terminal to ask on)"
+    local reply
+    read -r -p "Go ahead? [y/N] " reply
+    [[ "$reply" =~ ^[Yy] ]] || die "Cancelled"
+  fi
+
+  local slugs=() prs=() slug pr url label
+  for i in "${!ship[@]}"; do
+    svc="${ship[$i]}" branch="${branches[$i]}" path="$dir/${ship[$i]}"
+    slug="$(repo_slug "$svc")"
+    git -C "$path" push --quiet -u origin "$branch" ||
+      die "$svc: couldn't push $branch. Nothing was merged."
+    pr="$(gh pr list --repo "$slug" --head "$branch" --state open --json number --jq '.[0].number // empty')"
+    if [ -n "$pr" ]; then
+      ok "$svc: pushed to #$pr"
+    else
+      base="$(default_ref "$svc")"
+      label="$(branch_label "$branch")"
+      url="$(cd "$path" && gh pr create --repo "$slug" --head "$branch" --base "${base#origin/}" --fill ${label:+--label "$label"})" ||
+        die "$svc: couldn't open a PR. Nothing was merged."
+      pr="${url##*/}"
+      ok "$svc: opened $url"
+    fi
+    slugs+=("$slug")
+    prs+=("$pr")
+  done
+
+  if [ ${#ship[@]} -gt 0 ]; then
+    info "Waiting for CI (up to ${timeout}m)..."
+    local start=$SECONDS waiting buckets
+    while :; do
+      waiting=""
+      for i in "${!ship[@]}"; do
+        svc="${ship[$i]}" slug="${slugs[$i]}" pr="${prs[$i]}"
+        # Until GitHub has the pushed commit, the checks it reports are old.
+        head="$(gh pr view "$pr" --repo "$slug" --json headRefOid --jq .headRefOid 2>/dev/null || true)"
+        if [ "$head" != "$(git -C "$dir/$svc" rev-parse HEAD)" ]; then waiting=1; continue; fi
+        # Exits non-zero while checks are pending or before any are reported.
+        buckets="$(gh pr checks "$pr" --repo "$slug" --json bucket --jq '[.[].bucket] | join(" ")' 2>/dev/null || true)"
+        case " $buckets " in
+          *" fail "* | *" cancel "*)
+            die "$svc: CI failed on https://github.com/$slug/pull/$pr. Nothing was merged; fix it, commit, and run dgg ship again." ;;
+          "  ")
+            # Every repo runs CI on pull requests, so none means it hasn't started.
+            [ $((SECONDS - start)) -lt 300 ] ||
+              die "$svc: no CI checks on https://github.com/$slug/pull/$pr after 5 minutes. Nothing was merged."
+            waiting=1 ;;
+          *" pending "*) waiting=1 ;;
+        esac
+      done
+      [ -n "$waiting" ] || break
+      [ $((SECONDS - start)) -lt $((timeout * 60)) ] ||
+        die "CI still running after ${timeout}m. Nothing was merged; run dgg ship again to keep waiting."
+      sleep 15
+    done
+    ok "CI passed"
+
+    # Check every PR can merge before merging any, so one blocked PR doesn't
+    # leave the others half-merged.
+    local state tries
+    for i in "${!ship[@]}"; do
+      svc="${ship[$i]}" slug="${slugs[$i]}" pr="${prs[$i]}"
+      tries=0
+      while :; do
+        state="$(gh pr view "$pr" --repo "$slug" --json mergeStateStatus --jq .mergeStateStatus)"
+        [ "$state" = "UNKNOWN" ] && [ $tries -lt 10 ] || break
+        tries=$((tries + 1))
+        sleep 3
+      done
+      case "$state" in
+        DIRTY) die "$svc: https://github.com/$slug/pull/$pr conflicts with its base. Nothing was merged." ;;
+        BLOCKED) die "$svc: https://github.com/$slug/pull/$pr is blocked (a required review or check). Nothing was merged." ;;
+        BEHIND) die "$svc: https://github.com/$slug/pull/$pr must be brought up to date with its base. Nothing was merged." ;;
+        UNKNOWN) die "$svc: GitHub hasn't worked out whether https://github.com/$slug/pull/$pr can merge. Nothing was merged; try again." ;;
+      esac
+    done
+
+    local merged=()
+    for i in "${!ship[@]}"; do
+      svc="${ship[$i]}" slug="${slugs[$i]}" pr="${prs[$i]}"
+      gh pr merge "$pr" --repo "$slug" --merge >/dev/null ||
+        die "$svc: merging https://github.com/$slug/pull/$pr failed.${merged[*]:+ Already merged: ${merged[*]}.} The environment is kept."
+      merged+=("$svc")
+      ok "$svc: merged https://github.com/$slug/pull/$pr"
+    done
+  fi
+
+  if [ -n "$teardown" ]; then
+    cd "$ROOT"
+    cmd_rm "$name"
+  elif [ ${#later[@]} -gt 0 ]; then
+    info "Kept '$name': ${later[*]} still to ship."
+  else
+    info "Kept '$name' (--keep)."
+  fi
+}
+
 cmd_ls() {
   require_init
   local name total running status trees svc branch
@@ -1912,6 +2135,17 @@ Environments
   up [name] [svc…]        Start (re-renders config first)
   down [name]             Stop; keeps the database and worktrees
   rm <name> [--force]     Delete containers, volumes, worktrees (not branches)
+  ship [name] [options]   Push each worktree branch with new commits, open a
+                          PR for it (labelled by its prefix), wait for CI on
+                          all of them, merge them (merge commits), then rm the
+                          environment. Merges nothing unless every PR is green
+                          and mergeable; run it again to resume.
+      --only svc,…            Ship just these; the environment stays
+      --independent           Allow chat-gui and website together (only if the
+                              website change doesn't need the new chat-gui)
+      --keep                  Merge but keep the environment
+      --timeout MINUTES       How long to wait for CI (default 60)
+      --yes                   Don't ask first (required without a terminal)
 
 Working in one ([name] can be omitted inside envs/<name>/)
   url [name]              Print the site URL
@@ -1956,6 +2190,7 @@ main() {
     down|stop) cmd_down "$@" ;;
     restart) cmd_restart "$@" ;;
     rm|remove|destroy) cmd_rm "$@" ;;
+    ship) cmd_ship "$@" ;;
     ls|list) cmd_ls "$@" ;;
     status) cmd_status "$@" ;;
     url) cmd_url "$@" ;;

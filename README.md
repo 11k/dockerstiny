@@ -28,7 +28,7 @@ dgg create my-feature --with website,chat-gui
 ```
 
 4. Open `https://my-feature.dgg.localhost` (`dgg open my-feature`). To log in, `dgg open my-feature --as admin` (any username), or `https://my-feature.dgg.localhost/impersonate` to type one in. The site's log-in and account menus also list Admin and the newest users to switch to. Your code is in `envs/my-feature/`.
-5. When the feature ships, `dgg rm my-feature`. To tear down everything, run `./scripts/cleanup.sh`.
+5. When the feature is done, commit it and run `dgg ship my-feature`: it opens a PR in each repo you changed, merges them once CI passes, and removes the environment. `dgg rm my-feature` removes one without shipping. To tear down everything, run `./scripts/cleanup.sh`.
 
 ## Environments
 
@@ -43,7 +43,10 @@ dgg add chat-bug live-ws --base               # …or just switch a service on f
 dgg down tts-fix                              # stop it; database and worktrees are kept
 dgg up tts-fix
 dgg rm tts-fix                                # containers, volumes, worktrees — never branches
+dgg ship tts-fix                              # push, PR, wait for CI, merge, then rm
 ```
+
+`dgg ship` handles every repo the environment has commits in, and merges nothing unless all of their PRs pass CI and can merge (merge commits, in the order chat, live-ws, chat-gui, website). New PRs take their text from the commits and their label from the branch prefix; open one yourself first to write your own. If it stops, fix the cause and run it again. Since website builds against the released `dgg-chat-gui` package, it won't merge chat-gui and website changes together: ship chat-gui with `--only chat-gui`, release it, bump the dependency in website, then ship again (or pass `--independent` if the website change doesn't need it). `--keep` merges without removing the environment.
 
 `--with` lists the services you're *changing*. Each gets a git worktree in `envs/<name>/<service>` on a branch named after the environment (created from origin's default branch if it doesn't exist yet). Services you don't list still run, from shared images built off origin's default branch — `dgg update` refreshes those, along with the canonical clones and the `default` database snapshot (migrated), so the next environment starts from the latest code. The website is the exception: every environment gets a website checkout, because its asset build bakes in the environment's URLs. Without `--with website` it's a detached checkout of the default branch.
 
@@ -74,7 +77,8 @@ dgg is meant to be driven by an agent as comfortably as by hand:
 * Without a terminal, output is plain and short. Install and build output goes to `envs/<name>/create.log` and only surfaces on failure (`DGG_VERBOSE=1` to stream it).
 * Every environment gets a generated `envs/<name>/CLAUDE.md` with its URL, its worktrees and branches, and how each kind of change takes effect.
 * `CLAUDE.md` tells an agent that a feature means a new environment, how to choose its services from where the code lives, and to grow it with `dgg add` rather than recreate — so "implement X" from a session started in this directory creates the environment itself.
-* Claude Code permission rules ship in `.claude/settings.json`, and dgg writes the same rules into each environment and worktree (Claude Code doesn't read settings from parent directories). Routine commands run without prompts; `dgg rm`, `dgg snapshot save|rm` and `scripts/cleanup.sh` always ask; files holding live API keys (`config/` and the rendered chat/live-ws configs) can't be read.
+* Claude Code permission rules ship in `.claude/settings.json`, and dgg writes the same rules into each environment and worktree (Claude Code doesn't read settings from parent directories). Routine commands run without prompts; `dgg rm`, `dgg ship`, `dgg snapshot save|rm` and `scripts/cleanup.sh` always ask; files holding live API keys (`config/` and the rendered chat/live-ws configs) can't be read.
+* `/ship-env` (`.claude/skills/ship-env/`, linked into every environment and worktree) has Claude commit the work, write the PRs and then run `dgg ship`. Only you can start it.
 * `dgg snapshot save` refuses to replace an existing snapshot without `--force`.
 
 ### TTS webhooks

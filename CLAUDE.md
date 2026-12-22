@@ -105,6 +105,8 @@ Label every PR by its branch prefix — the same labels exist in website-private
 
 `gh pr create --label <label>`, or `gh pr edit --add-label <label>` afterwards. Use only these labels; don't create new ones.
 
+`dgg ship <name>` finishes an environment: it pushes each worktree branch with new commits, opens a labelled PR where there isn't one (text from the commits), waits for CI on all of them, merges them with merge commits, then runs `dgg rm`. It merges nothing unless every PR is green and mergeable, refuses chat-gui and website changes together (website builds against the released chat-gui package; `--only chat-gui` first, or `--independent`), and resumes when rerun. The `/ship-env` skill (`.claude/skills/ship-env/`) wraps it: Claude commits and writes the PRs, then runs it. Never run `dgg ship` unless the user asked for it; dgg links the skill into each environment and worktree (`link_agent_skills` in `bin/dgg`).
+
 ## Common Commands
 
 ```bash
@@ -116,6 +118,7 @@ dgg ls [--json]
 dgg status <name> [--json]                 # per-service health + worktrees; non-zero exit on problems (cron "exited (0)" is normal)
 dgg up <name> / dgg down <name>            # down keeps the DB and worktrees
 dgg rm <name>                              # containers, volumes, worktrees (refuses if dirty; never deletes branches)
+dgg ship <name>                            # push, PR per repo, wait for CI, merge all (merge commits), then rm — see below
 
 # Inside envs/<name>/ the name is optional
 dgg logs <name> -f chat
@@ -149,7 +152,7 @@ dgg open <name> --as admin                 # any username; bare --as opens the i
 - Output is plain (no colour) and terse when stdout isn't a terminal. Install/build output goes to `envs/<name>/create.log` (base images: `.dgg/build.log`; `dgg update`: `.dgg/update.log`) and is shown only on failure; `DGG_VERBOSE=1` streams it.
 - `dgg exec` drops the TTY automatically when there isn't one; `dgg logs` defaults to `--tail 100`.
 - Each environment gets a generated `envs/<name>/CLAUDE.md` (`AGENTS.md` links to it) (its URL, which services are worktrees and on which branch, how each kind of change takes effect) — read it before working in one.
-- Permissions: `.claude/settings.json` here allows the routine dgg commands (including `snapshot restore` — it only touches one environment and keeps a backup), keeps `dgg rm`, `dgg snapshot save|rm` and `scripts/cleanup.sh` on ask, and denies reading files that hold live API keys (`config/`, the rendered chat and live-ws configs, the canonical clones' local configs). Claude Code only reads settings from the directory a session starts in, so dgg writes the same rules to `envs/<name>/.claude/settings.json` and to `.claude/settings.local.json` in each worktree (`agent_settings_json` in `bin/dgg` — keep the two lists in sync).
+- Permissions: `.claude/settings.json` here allows the routine dgg commands (including `snapshot restore` — it only touches one environment and keeps a backup), keeps `dgg rm`, `dgg ship`, `dgg snapshot save|rm` and `scripts/cleanup.sh` on ask, and denies reading files that hold live API keys (`config/`, the rendered chat and live-ws configs, the canonical clones' local configs). Claude Code only reads settings from the directory a session starts in, so dgg writes the same rules to `envs/<name>/.claude/settings.json` and to `.claude/settings.local.json` in each worktree (`agent_settings_json` in `bin/dgg` — keep the two lists in sync).
 - Don't read `config/`. To change a shared setting, tell the user which key to edit.
 
 ## Frontend Stack (website)
